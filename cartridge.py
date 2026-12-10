@@ -1,10 +1,8 @@
-
-
 class Cartridge:
-    def __int__(self):
-        pass
-    
+    def __init__(self):
+        self.rom = b""
+
     def load(self, filename):
-        
         with open(filename, "rb") as f:
-            return list(f.read())
+            self.rom = f.read()
+        return self.rom

@@ -1,3 +1,5 @@
+import random
+
 class Graphics:
     def __init__(self, memory):
         self.memory = memory
@@ -12,10 +14,15 @@ class Graphics:
                        (85, 85, 85),
                        (0, 0, 0)]
         self.window_line = 0
+        self.stat_irq_line = False
+        self.bg_priority = [[False] * 160 for _ in range(144)]
+        
     def reset_window_line(self):
         self.window_line = 0
     def set_mode(self, mode):
         self.mode = mode
+        self.update_stat()
+        self.update_stat_interrupt()
     def update_mode(self):
         if self.LY >= 144:
             self.set_mode(1)
@@ -23,13 +30,16 @@ class Graphics:
             self.set_mode(2) 
     def advance_scanline(self):
         self.LY += 1
+        self.mode_clock = 0
+
         if self.LY == 144:
+            self.set_mode(1)
             self.request_interrupt(0)
-            if self.LY > 153:
-                self.LY = 0
-                self.reset_window_line()  
-                self.mode_clock = 0
-                self.update_mode()
+
+        elif self.LY > 153:
+            self.LY = 0
+            self.reset_window_line()
+            self.set_mode(2)
     def get_ly(self):
         return self.LY
     def get_lyc(self):
@@ -38,39 +48,44 @@ class Graphics:
         return self.LY == self.get_lyc()
     def step(self, cycles):
         while cycles > 0:
-            if self.LY < 144:
-                if self.mode == 2:
-                    duration = 80
-                elif self.mode == 3:
-                    duration = 172
-                else:
-                    duration = 204
-            else:
+            if self.LY >= 144:
                 duration = 456
+            elif self.mode == 2:
+                duration = 80
+            elif self.mode == 3:
+                duration = 172
+            else:
+                duration = 204
             remaining = duration - self.mode_clock
             elapsed = min(cycles, remaining)
             self.mode_clock += elapsed
             cycles -= elapsed
             if self.mode_clock >= duration:
+                self.mode_clock -= duration
                 if self.LY >= 144:
                     self.advance_scanline()
                 elif self.mode == 2:
-                    self.mode_clock = 0
                     self.set_mode(3)
                 elif self.mode == 3:
-                    self.mode_clock = 0
                     self.set_mode(0)
-                else:
+                elif self.mode == 0:
                     self.advance_scanline()
-    def get_tile(self, tile_id):
+                    if self.LY < 144:
+                        self.set_mode(2)
+        self.update_stat()
+        self.update_stat_interrupt()
+    def get_tile(self, tile_id, bank=0):
         address = self.get_tile_address(tile_id)
         tile_data = []
-        
+
         for i in range(16):
-            tile_data.append(self.memory.read(address + i))
-            
+            tile_data.append(self.memory.read_vram(address + i, bank))
+
         return self.decode_tile(tile_data)
-    
+    def get_tile_attributes(self, map_base, x, y):
+        address = map_base + y * 32 + x
+        return self.memory.read_vram(address, 1)
+
     def decode_tile_row(self,low, high):
         pixels = []
         # each bit is a pixels color. bit 7 of both bytes = pixel 0 color, bit 6 of both bytes = pixel 1 color
@@ -89,35 +104,72 @@ class Graphics:
             decoded = self.decode_tile_row(low, high)
             tiles.append(decoded)
         return tiles
-    
-    def draw_tile(self, surface, tile_id, x, y):
-        tile = self.get_tile(tile_id)
-        
+    def decode_tile_attributes(self, attributes):
+        palette = attributes & 0x07
+        bank = (attributes >> 3) & 0x01
+        x_flip = bool(attributes & 0x20)
+        y_flip = bool(attributes & 0x40)
+        priority = bool(attributes & 0x80)
+
+        return palette, bank, x_flip, y_flip, priority
+    def draw_tile(self, surface, tile_id, x, y, palette=0, bank=0):
+        tile = self.get_tile(tile_id, bank)
+
         for tile_y in range(8):
             for tile_x in range(8):
-                
                 screen_x = x + tile_x
                 screen_y = y + tile_y
-                
+
                 if 0 <= screen_x < 160 and 0 <= screen_y < 144:
                     color_id = tile[tile_y][tile_x]
-                    self.framebuffer[screen_y][screen_x] = color_id 
-                    color = self.get_background_color(color_id)
-                    surface.set_at((screen_x, screen_y),color)       
+                    self.framebuffer[screen_y][screen_x] = color_id
+                    color = self.get_background_color(color_id, palette)
+                    surface.set_at((screen_x, screen_y), color)     
     def draw_background(self, surface):
-        self.framebuffer = [[0] * 160 for _ in range(144)] 
-        if not self.bg_enabled():
-            surface.fill(self.colors[0])
-            return
         self.update_scroll()
-        for tile_y in range(32):
-            for tile_x in range(32):
-                tile_id = self.get_tile_id(tile_x, tile_y)
-                world_x = tile_x * 8
-                world_y = tile_y * 8
-                screen_x, screen_y = self.world_to_screen(world_x, world_y)
-                
-                self.draw_tile(surface, tile_id, screen_x, screen_y)
+        self.framebuffer = [[0] * 160 for _ in range(144)]
+        self.bg_priority = [[False] * 160 for _ in range(144)]
+
+        tile_cache = {}
+
+        for screen_y in range(144):
+            for screen_x in range(160):
+                world_x = (screen_x + self.SCX) & 0xFF
+                world_y = (screen_y + self.SCY) & 0xFF
+
+                tile_x = world_x // 8
+                tile_y = world_y // 8
+                pixel_x = world_x % 8
+                pixel_y = world_y % 8
+
+                map_base = self.get_bg_tile_map_base()
+                map_address = map_base + tile_y * 32 + tile_x
+
+                tile_id = self.memory.read_vram(map_address, 0)
+                attributes = self.memory.read_vram(map_address, 1)
+
+                palette, bank, x_flip, y_flip, priority = self.decode_tile_attributes(attributes)
+
+                key = (tile_id, bank)
+
+                if key not in tile_cache:
+                    tile_cache[key] = self.get_tile(tile_id, bank)
+
+                tile = tile_cache[key]
+
+                if x_flip:
+                    pixel_x = 7 - pixel_x
+
+                if y_flip:
+                    pixel_y = 7 - pixel_y
+
+                color_id = tile[pixel_y][pixel_x]
+
+                self.framebuffer[screen_y][screen_x] = color_id
+                self.bg_priority[screen_y][screen_x] = priority
+
+                color = self.get_background_color(color_id, palette)
+                surface.set_at((screen_x, screen_y), color)
     def world_to_screen(self, world_x, world_y):
         screen_x = (world_x - self.SCX) % 256
         screen_y = (world_y - self.SCY) % 256
@@ -130,7 +182,8 @@ class Graphics:
         self.SCX = self.memory.read(0xFF43) #SCX
         self.SCY = self.memory.read(0xFF42) #SCY
     def get_tile_id(self, x, y):
-        return self.memory.read(self.get_bg_tile_map_base() + y * 32 +x)
+        address = self.get_bg_tile_map_base() + y * 32 + x
+        return self.memory.read_vram(address, 0)
     def get_lcdc(self):
         return self.memory.read(0xFF40) 
         """
@@ -169,10 +222,21 @@ class Graphics:
                 f"{self.get_tile_id(x, y):02X}"
             )
         print(" ".join(values))
-    def get_background_color(self, color_id):
-        bgp = self.memory.read(0xFF47)
-        shade_id = (bgp >> (color_id * 2)) & 0x03
-        return self.colors[shade_id]
+    def get_background_color(self, color_id, palette):
+        index = palette * 8 + color_id * 2
+        low = self.memory.bg_palette_ram[index]
+        high = self.memory.bg_palette_ram[index + 1]
+        color = low | (high << 8)
+
+        red = color & 0x1F
+        green = (color >> 5) & 0x1F
+        blue = (color >> 10) & 0x1F
+
+        return (
+            (red * 255) // 31,
+            (green * 255) // 31,
+            (blue * 255) // 31
+        )
     def window_enabled(self):
         return bool(self.get_lcdc() & 0x20)
     def get_window_tile_map_base(self):
@@ -206,8 +270,10 @@ class Graphics:
         # Bit 5: Flip sprite horizontally
         x_flip = bool(attributes & 0x20)
         # Bit 4: Select palette 0 or 1
-        palette = 1 if attributes & 0x10 else 0
-        return priority, y_flip, x_flip, palette
+        palette = attributes & 0x07
+        # Bit 3: VRAM bank (0 or 1)
+        vramBank = (attributes >> 3) & 0x01
+        return priority, y_flip, x_flip, palette, vramBank
     def get_sprite_height(self):    
         if self.get_lcdc() & 0x04:        
             return 16    
@@ -216,43 +282,104 @@ class Graphics:
         if self.get_sprite_height() == 16:        
             return tile_id & 0xFE    
         return tile_id 
-    def get_sprite_color(self, color_id, palette):    
-        address = 0xFF49 if palette else 0xFF48    
-        palette_data = self.memory.read(address)    
-        shade_id = (palette_data >> (color_id * 2)) & 0x03    
-        return self.colors[shade_id] 
-    def draw_sprite(self, surface, index):    
-        y, x, tile_id, attributes = self.get_sprite(index)    
-        if x == 0 or x >= 168 or y == 0 or y >= 160:
-            return    
-        screen_x = x - 8    
-        screen_y = y - 16    
-        priority, y_flip, x_flip, palette = self.get_sprite_attributes(attributes) 
-        height = self.get_sprite_height()    
-        if height == 16:
-            tile_id &= 0xFE    
-            for tile_y in range(height):        
-                source_y = height - 1 - tile_y if y_flip else tile_y        
-                if height == 16:            
-                    current_tile = tile_id + source_y // 8            
-                    row = source_y % 8        
-                else:            
-                    current_tile = tile_id            
-                    row = source_y        
-                tile = self.get_tile(current_tile)        
-                for tile_x in range(8):            
-                    source_x = 7 - tile_x if x_flip else tile_x            
-                    pixel_x = screen_x + tile_x            
-                    pixel_y = screen_y + tile_y  
-                    if priority and self.framebuffer[pixel_y][pixel_x] != 0:    
-                        continue          
-                    if not (0 <= pixel_x < 160 and 0 <= pixel_y < 144):                
-                        continue 
+    def get_sprite_color(self, color_id, palette):
+        index = palette * 8 + color_id * 2
+        low = self.memory.obj_palette_ram[index]
+        high = self.memory.obj_palette_ram[index + 1]
+        color = low | (high << 8)
+
+        red = color & 0x1F
+        green = (color >> 5) & 0x1F
+        blue = (color >> 10) & 0x1F
+
+        return (
+            (red * 255) // 31,
+            (green * 255) // 31,
+            (blue * 255) // 31
+        )
     def draw_sprites(self, surface):
         if not self.get_lcdc() & 0x02:
-            return 
-        for index in range(40):
-            self.draw_sprite(surface, index)
+            return
+
+        height = self.get_sprite_height()
+        lcdc = self.get_lcdc()
+        bg_priority_enabled = bool(lcdc & 0x01)
+
+        tile_cache = {}
+
+        for screen_y in range(144):
+            selected = []
+
+            for index in range(40):
+                y, x, tile_id, attributes = self.get_sprite(index)
+                sprite_y = y - 16
+
+                if sprite_y <= screen_y < sprite_y + height:
+                    selected.append((index, y, x, tile_id, attributes))
+
+                    if len(selected) == 10:
+                        break
+
+            sprite_line = [None] * 160
+
+            for index, y, x, tile_id, attributes in selected:
+                screen_x = x - 8
+                screen_sprite_y = y - 16
+
+                if x == 0 or x >= 168:
+                    continue
+
+                priority, y_flip, x_flip, palette, bank = self.get_sprite_attributes(attributes)
+
+                if height == 16:
+                    tile_id &= 0xFE
+
+                source_y = screen_y - screen_sprite_y
+
+                if y_flip:
+                    source_y = height - 1 - source_y
+
+                current_tile = tile_id + source_y // 8
+                row = source_y % 8
+
+                key = (current_tile, bank)
+
+                if key not in tile_cache:
+                    tile_cache[key] = self.get_sprite_tile(current_tile, bank)
+
+                tile = tile_cache[key]
+
+                for tile_x in range(8):
+                    pixel_x = screen_x + tile_x
+
+                    if not 0 <= pixel_x < 160:
+                        continue
+
+                    if sprite_line[pixel_x] is not None:
+                        continue
+
+                    source_x = 7 - tile_x if x_flip else tile_x
+                    color_id = tile[row][source_x]
+
+                    if color_id == 0:
+                        continue
+
+                    sprite_line[pixel_x] = (color_id, palette, priority)
+
+            for screen_x, sprite_pixel in enumerate(sprite_line):
+                if sprite_pixel is None:
+                    continue
+
+                color_id, palette, sprite_priority = sprite_pixel
+                bg_color_id = self.framebuffer[screen_y][screen_x]
+                bg_tile_priority = self.bg_priority[screen_y][screen_x]
+
+                if bg_priority_enabled and bg_color_id != 0:
+                    if bg_tile_priority or sprite_priority:
+                        continue
+
+                color = self.get_sprite_color(color_id, palette)
+                surface.set_at((screen_x, screen_y), color)
     def get_scaleline_sprites(self, ly):
         sprites = []
         height = self.get_sprite_height()
@@ -266,24 +393,35 @@ class Graphics:
         return sprites
     def request_interrupt(self, bit):
         interrupt_flags = self.memory.read(0xFF0F)
-        self.memory.write(0xFF0F, interrupt_flags | (1 << bit))
-        
+        self.memory.write(0xFF0F, interrupt_flags | (1 << bit)) 
     def get_stat(self):
         stat = self.memory.read(0xFF41) & 0x78
         stat |= self.mode & 0x03
         if self.lyc_equal():
             stat |= 0x04
         return stat | 0x80
+    def update_stat(self):
+        self.memory.io[0x41] = self.get_stat()
+    def update_stat_interrupt(self):
+        stat = self.get_stat()
+        combination = (stat & (1 << 3) and self.mode == 0) | (stat & (1 << 4) and self.mode == 1) | (stat & (1 << 5) and self.mode == 2) | (stat & (1 << 6) and self.lyc_equal())
+        if combination and not self.stat_irq_line:
+            self.request_interrupt(1)
+        self.stat_irq_line = bool(combination)
     def print_oam(self):
         for index in range(40):
             y_pos, x_pos, tile_id, attributes = self.get_sprite(index)
             print(f"Sprite {index} | X: {x_pos} | Y: {y_pos} | Tile ID: {tile_id} | Attributes: {attributes}")
     def print_sprite_attributes(self, attributes):
-        priority, y_flip, x_flip, palette = self.get_sprite_attributes(attributes)
-        print(f"Priority: {priority} Vertical Flip: {y_flip} Horizontal Flip: {x_flip} Palette: {palette}")
-    def get_sprite_tiles(self, tile_id):
-        if self.get_sprite_height() == 16:        
-            return tile_id, tile_id & 0xFE
-        return tile_id
+        priority, y_flip, x_flip, palette, vram_bank = self.get_sprite_attributes(attributes)
+        print(f"Priority: {priority} Vertical Flip: {y_flip} Horizontal Flip: {x_flip} Palette: {palette} VRAM Bank: {vram_bank}")
+    def get_sprite_tile(self, tile_id, bank=0):
+        address = 0x8000 + tile_id * 16
+        tile_data = []
+
+        for i in range(16):
+            tile_data.append(self.memory.read_vram(address + i, bank))
+
+        return self.decode_tile(tile_data)
         
     
