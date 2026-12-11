@@ -19,9 +19,12 @@ class Memory:
         self.obj_palette_ram = bytearray(0x40)
         self.bgpi = 0
         self.obpi = 0
+        self.graphics = None
         
     def read(self, address):
         if 0x8000 <= address <= 0x9FFF:
+            if self.graphics is not None and self.graphics.mode == 3:
+                return 0xFF
             return self.vram_banks[self.vbk][address - 0x8000]
         if 0xA000 <= address <= 0xBFFF:
             return self.eram[address - 0xA000]
@@ -30,6 +33,8 @@ class Memory:
         if 0xE000 <= address <= 0xFDFF:
             return self.read(address - 0x2000)
         if 0xFE00 <= address <= 0xFE9F:
+            if self.graphics is not None and self.graphics.mode in (2, 3):
+                return 0xFF
             return self.oam[address - 0xFE00]
         if 0xFF80 <= address <= 0xFFFE:
             return self.hram[address - 0xFF80]
@@ -61,11 +66,12 @@ class Memory:
             if address == 0xFF6B:
                 return self.obj_palette_ram[self.obpi & 0x3F]
             return self.io[address - 0xFF00]
-            return self.io[address - 0xFF00]
         return self.data[address]
 
     def write(self, address, value):
         if 0x8000 <= address <= 0x9FFF:
+            if self.graphics is not None and self.graphics.mode == 3:
+                return
             self.vram_banks[self.vbk][address - 0x8000] = value & 0xFF
             return
         if 0xA000 <= address <= 0xBFFF:
@@ -78,6 +84,8 @@ class Memory:
             self.write(address - 0x2000, value)
             return
         if 0xFE00 <= address <= 0xFE9F:
+            if self.graphics is not None and self.graphics.mode in (2, 3):
+                return
             self.oam[address - 0xFE00] = value & 0xFF
             return
         if 0xFF80 <= address <= 0xFFFE:
@@ -93,17 +101,11 @@ class Memory:
         if address == 0xFF0F:
             self.IF = value & 0x1F
             return
-        if address == 0xFF4F:
-            self.vbk = value & 0x01
-            return
-        if 0xFF00 <= address <= 0xFF7F:
-            self.io[address - 0xFF00] = value & 0xFF
-            return
-        if address == 0xFFFF:
-            self.IE = value & 0x1F
-            return
-        if address == 0xFF0F:
-            self.IF = value & 0x1F
+        if address == 0xFF45:
+            self.io[0x45] = value & 0xFF
+            if self.graphics is not None:
+                self.graphics.update_stat()
+                self.graphics.update_stat_interrupt()
             return
         if address == 0xFF04:
             self.timer.write_div(value)
@@ -139,7 +141,7 @@ class Memory:
         if 0xFF00 <= address <= 0xFF7F:
             self.io[address - 0xFF00] = value & 0xFF
             return
-        self.data[address] = value
+
     def read_vram(self, address, bank):
         if not 0x8000 <= address <= 0x9FFF:
             raise ValueError("Invalid VRAM address")
@@ -153,4 +155,7 @@ class Memory:
         if bank not in (0, 1):
             raise ValueError("Invalid VRAM bank")
         self.vram_banks[bank][address - 0x8000] = value & 0xFF
-            
+    def read_oam(self, address):
+        if not 0xFE00 <= address <= 0xFE9F:
+            raise ValueError("Invalid OAM address")
+        return self.oam[address - 0xFE00]

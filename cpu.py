@@ -725,7 +725,7 @@ class CPU:
             return self.execute_cb(cb_opcode)
             
         else:
-            print("Unknown opcode:", hex(opcode))
+            raise NotImplementedError(f"Unknown opcode: {hex(opcode)} at {hex(self.PC - 1)}")
             
     def execute_cb(self, opcode):
         group = (opcode >> 6) & 0x03

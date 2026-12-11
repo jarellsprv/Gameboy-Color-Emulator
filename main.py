@@ -16,6 +16,7 @@ clock = pygame.time.Clock()
 graphics = Graphics(memory)
 screen = pygame.display.set_mode((480, 432))
 gameboy_screen = pygame.Surface((160, 144))
+graphics.surface = gameboy_screen
 
 running = True
 
@@ -35,14 +36,17 @@ while running:
     if keys[pygame.K_UP]:
         graphics.SCY = (graphics.SCY - 2) & 0xFF
 
-    graphics.update_scroll()
-
-    graphics.window_line = 0
-
     gameboy_screen.fill((255, 255, 255))
-    graphics.draw_background(gameboy_screen)
-    graphics.draw_window(gameboy_screen)
-    graphics.draw_sprites(gameboy_screen)
+
+    frame_cycles = 0
+
+    while frame_cycles < 456 * 154:
+        machine_cycles = cpu.step()
+        cycles = machine_cycles * 4
+
+        graphics.step(cycles)
+
+        frame_cycles += cycles
 
     scaled = pygame.transform.scale(gameboy_screen, (480, 432))
 
