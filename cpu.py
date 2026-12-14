@@ -1,8 +1,6 @@
 class CPU:
     def __init__(self, memory):
-        
         self.memory = memory
-        
         self.A = 0
         self.F = 0
         self.B = 0
@@ -11,13 +9,12 @@ class CPU:
         self.E = 0
         self.H = 0
         self.L = 0
-        
         self.SP = 0
-        self.PC = 0x100 # where execution starts on ROM boot
+        self.PC = 0x100
         self.halted = False
         self.stopped  = False
         self.ime = False
-      
+        self.ime_pending = 0
     def get_bc(self):
         return (self.B << 8) | self.C
     def set_bc(self, value):
@@ -51,7 +48,6 @@ class CPU:
             self.set_hl(value)
         elif pair == 3:
             self.SP = value
-    
     def get_flag(self,bit):
         return (self.F >> bit) & 1
     def set_flag(self, bit, value): 
@@ -59,7 +55,6 @@ class CPU:
             self.F |= (1 << bit) 
         else:
             self.F &= ~(1 << bit)
-            
     def set_register(self, src, dest):
         if dest == 0:
             self.B = src
@@ -94,13 +89,11 @@ class CPU:
             return self.memory.read(self.get_hl())
         elif src == 7:
             return self.A
-        
     def read_byte(self):
         byte = self.memory.read(self.PC) 
-        self.PC += 1
+        self.PC = (self.PC + 1) & 0xFFFF
         return byte
     def read_word(self):
-        # gameboy is littl endian so it reads low to high
         low  = self.read_byte()
         high  = self.read_byte()
         return (high << 8) | low
@@ -113,10 +106,8 @@ class CPU:
     def push_word(self, value):
         self.SP = (self.SP - 1) & 0xFFFF
         self.memory.write(self.SP, (value >> 8) & 0xFF)
-        
         self.SP = (self.SP - 1) & 0xFFFF
         self.memory.write(self.SP, value & 0xFF)
-         
     def add_op(self, value):
         result = self.A + value
         self.set_flag(7, (result & 0xFF) == 0)
@@ -139,12 +130,6 @@ class CPU:
         self.set_flag(5, ((self.A & 0xF) < (value & 0xF)))
         self.set_flag(4, self.A < value)
         self.A = result & 0xFF
-        print(
-            "SUB",
-            hex(self.A),
-            "-",
-            hex(value),
-            )
     def subc_op(self, value):
         carry = self.get_flag(4)
         result = self.A - value - carry
@@ -194,10 +179,13 @@ class CPU:
     def step(self):
         opcode = self.read_byte()
         return self.execute(opcode)
-    
     def check_interrupts(self):
+        # EI only takes effect after the instruction that follows it
+        if self.ime_pending:
+            self.ime_pending -= 1
+            if self.ime_pending == 0:
+                self.ime = True
         pending = self.memory.read(0xFFFF) & self.memory.read(0xFF0F)
-        
         if not self.ime or pending ==0:
             return 0
         if pending & 0x01:
@@ -215,25 +203,21 @@ class CPU:
         else:
             vector = 0x0060
             bit = 0x10
-        
         self.ime = False
+        self.halted = False         # an interrupt wakes the CPU up from HALT
         interrupt_flags = self.memory.read(0xFF0F)
         self.memory.write(0xFF0F, interrupt_flags & ~bit)
         self.push_word(self.PC)
         self.PC = vector
-        
         return 5    
-
     def s8_jump(self):
         offset = self.read_byte()
-        
         if offset >= 0x80:
             offset -= 0x100
-        self.PC += offset
+        self.PC = (self.PC + offset) & 0xFFFF
     def call_op(self, a16):
         self.push_word(self.PC)
         self.PC = a16
-        
     def execute(self, opcode):
         family = opcode & 0xC0
         reg = (opcode >> 3) & 0x7
@@ -314,22 +298,20 @@ class CPU:
         elif opcode == 0x1F:
             old = self.get_flag(4)
             flag = self.A & 0x01
-
             self.A = self.A >> 1
             self.A |= (old << 7)
-
             self.set_flag(7, 0)
             self.set_flag(6, 0)
             self.set_flag(5, 0)
             self.set_flag(4, flag)
-
             return 1
         elif opcode == 0x0F:
             flag = self.A & 0x1
+            self.A = (self.A >> 1) | (flag << 7)
+            self.set_flag(7, 0)
+            self.set_flag(6, 0)
+            self.set_flag(5, 0)
             self.set_flag(4, flag)
-            self.A = self.A >> 1
-            flag = (flag << 7) & 0xFF
-            self.A |= flag
             return 1
         elif opcode == 0x02:
             self.memory.write(self.get_bc(), self.A)
@@ -393,7 +375,6 @@ class CPU:
             return 1
         elif opcode == 0x27: 
             correction = 0 
-        
             if self.get_flag(6) == 0: 
                 if self.get_flag(5) == 1 or (self.A & 0x0F) > 9: 
                     correction |= 0x06 
@@ -449,26 +430,21 @@ class CPU:
             return 2
         elif opcode == 0xE8:
             value = self.read_byte()
-
             if value >= 0x80:
                 value -= 0x100
-
             old_sp = self.SP
-
             self.set_flag(7, 0)
             self.set_flag(6, 0)
             self.set_flag(5, ((old_sp & 0xF) + (value & 0xF)) > 0xF)
             self.set_flag(4, ((old_sp & 0xFF) + (value & 0xFF)) > 0xFF)
-
             self.SP = (old_sp + value) & 0xFFFF
-
             return 4
         elif opcode == 0xFA:
             address = self.read_word()
             self.A = self.memory.read(address)
             return 4
         elif opcode == 0xFB:
-            self.ime = True
+            self.ime_pending = 2
             return 1
         elif opcode == 0xF0:
             offset = self.read_byte()
@@ -479,6 +455,7 @@ class CPU:
             return 2
         elif opcode == 0xF3:
             self.ime = False
+            self.ime_pending = 0
             return 1
         elif opcode == 0xF5: 
             self.push_word((self.A << 8) | self.F) 
@@ -610,7 +587,6 @@ class CPU:
         elif opcode == 0x76:
             self.halted = True
             return 1
-            
         elif family == 0x40:
             dest = (opcode >> 3) & 0x07
             src = opcode & 0x07
@@ -686,11 +662,9 @@ class CPU:
                         self.set_hl( (address - 1) & 0xFFFF)
                 return 2
             elif low4 == 3:
-                #INC 16 bit
                 self.set_pair( pair, (self.get_pair(pair) + 1) & 0xFFFF )
                 return 2
             elif low4 == 0xB:
-                #DEC 16 bit
                 self.set_pair( pair, (self.get_pair(pair) - 1) & 0xFFFF)
                 return 2
             elif low4 == 8:
@@ -701,9 +675,7 @@ class CPU:
                 self.memory.write(address + 1, upper)
                 return 5
             elif low4 == 9:
-                #ADD 16 bit
                 result = self.get_pair(pair) + self.get_hl()
-                
                 self.set_flag(6, 0)
                 self.set_flag(5, ( (self.get_pair(pair) & 0xFFF)+ (self.get_hl() & 0xFFF) > 0xFFF ) )
                 self.set_flag(4, result > 0xFFFF)
@@ -716,17 +688,14 @@ class CPU:
                 return 1
             elif operation == 5:
                 self.dec_op(reg)
-
                 if reg == 6:
                     return 3
                 return 1
         elif family == 0xC0:
             cb_opcode = self.read_byte()
             return self.execute_cb(cb_opcode)
-            
         else:
             raise NotImplementedError(f"Unknown opcode: {hex(opcode)} at {hex(self.PC - 1)}")
-            
     def execute_cb(self, opcode):
         group = (opcode >> 6) & 0x03
         operation = (opcode >> 3) & 0x07
@@ -800,17 +769,14 @@ class CPU:
             self.set_flag(7, ( (value >> bit) & 1 ) == 0)
             self.set_flag(6, 0)
             self.set_flag(5, 1)
-            
             if reg == 6:
-                return 4
+                return 3
             return 2
         elif group == 2:
             value = self.get_register(reg)
             bit = (opcode >> 3) & 0x07
             value &= ~(1 << bit )
-            
             self.set_register(value, reg)
-            
             if reg == 6:
                 return 4
             return 2
@@ -818,12 +784,9 @@ class CPU:
             value = self.get_register(reg)
             bit = (opcode >> 3) & 0x07
             value |= (1 << bit )
-            
             self.set_register(value, reg)
-            
             if reg == 6:
                 return 4
             return 2
         else:
             print("Unknown opcode:", hex(opcode))
-        
