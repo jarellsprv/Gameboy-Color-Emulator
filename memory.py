@@ -36,8 +36,6 @@ class Memory:
         self.rtc_select = 0
         
     def load_rom(self, rom):
-        # keeps the whole cartridge in rom_data. self.rom is only the 0x0000-0x7FFF window the CPU sees,
-        # it gets refreshed whenever the game switches banks, so reads stay as simple as before
         self.rom_data = bytearray(rom)
         if len(self.rom_data) < 0x8000:
             self.rom_data += bytearray(0x8000 - len(self.rom_data))
