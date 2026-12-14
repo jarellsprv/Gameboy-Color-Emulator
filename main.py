@@ -8,7 +8,6 @@ memory = Memory()
 
 cartridge = Cartridge()
 rom = cartridge.load("roms/Kirby's Dream Land 2 (USA, Europe) (SGB Enhanced).gb")
-# keeps the whole cartridge (needed for bank switching) and works out if it is a Game Boy or Game Boy Color game
 memory.load_rom(rom)
 cpu = CPU(memory)
 
@@ -70,13 +69,12 @@ while running:
                 memory.set_joypad_button(button, event.type == pygame.KEYDOWN)
     frame_cycles = 0
     while frame_cycles < 456 * 154:
-        m = cpu.check_interrupts()          # service pending interrupts first
+        m = cpu.check_interrupts()
         if cpu.halted:
             if memory.IE & memory.IF & 0x1F:
-                cpu.halted = False          # wake on any enabled pending interrupt
+                cpu.halted = False
                 m += 1
             else:
-                # nothing to do until the next PPU/timer event: skip ahead to it
                 dots = min(graphics.cycles_until_event(), memory.timer.cycles_until_tick())
                 m += max(1, dots // 4)
         else:
